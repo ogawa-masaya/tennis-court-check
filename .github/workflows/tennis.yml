@@ -1,0 +1,261 @@
+# さがみはら テニスコート空き確認（GitHub Actions 版）
+# 淵野辺公園・鹿沼公園のテニスコートの、土日祝 8:30〜16:30 の空きを5分ごとに確認し、
+# 新しい空きが出たら Gmail でメールします。ログインも予約もしません。
+# 事前に、リポジトリの Settings > Secrets and variables > Actions に次を登録してください。
+#   GMAIL_ADDRESS      送信に使う Gmail アドレス（通知もこのアドレスに届きます）
+#   GMAIL_APP_PASSWORD Google アカウントで作ったアプリ パスワード（16文字）
+#   MAIL_TO            （任意）別のアドレスで受け取りたいときだけ
+
+name: テニスコート空き確認
+
+on:
+  schedule:
+    - cron: "*/5 0-14,20-23 * * *"  # 日本時間 5:00〜23:55 に5分ごと（GitHub の時刻は UTC）
+  workflow_dispatch:                 # 手動で実行すると、空きがなくてもテストメールを送ります
+
+concurrency:
+  group: tennis-check
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 前回の状態を読み込む
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: tennis-state-${{ github.run_id }}
+          restore-keys: tennis-state-
+
+      - name: 空きを確認して通知する
+        id: check
+        shell: python
+        env:
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          import calendar, datetime as dt, http.client, json, os, smtplib, ssl, sys, time, urllib.parse
+          from email.message import EmailMessage
+
+          HOST = "sagamihara.rsv.ws-scs.jp"
+          SITE = f"https://{HOST}/web/index.jsp"
+          PARKS = {"淵野辺公園": "1020_1000", "鹿沼公園": "1020_1020"}
+          START_MIN, END_MAX = 830, 1630  # 8:30以降に始まり、16:30までに終わる枠
+          JST = dt.timezone(dt.timedelta(hours=9))
+          W = "月火水木金土日"
+          STATE = "state.json"
+
+
+          def holidays(y):
+              def nth_mon(m, n):
+                  d = dt.date(y, m, 1)
+                  return d + dt.timedelta(days=(7 - d.weekday()) % 7 + 7 * (n - 1))
+              k = y - 1980
+              base = {dt.date(y, 1, 1), nth_mon(1, 2), dt.date(y, 2, 11), dt.date(y, 2, 23),
+                      dt.date(y, 3, int(20.8431 + 0.242194 * k - k // 4)), dt.date(y, 4, 29), dt.date(y, 5, 3),
+                      dt.date(y, 5, 4), dt.date(y, 5, 5), nth_mon(7, 3), dt.date(y, 8, 11), nth_mon(9, 3),
+                      dt.date(y, 9, int(23.2488 + 0.242194 * k - k // 4)), nth_mon(10, 2), dt.date(y, 11, 3),
+                      dt.date(y, 11, 23)}
+              h = set(base)
+              for d in sorted(base):
+                  m = d + dt.timedelta(days=1)
+                  if m not in base and m + dt.timedelta(days=1) in base and m.weekday() != 6:
+                      h.add(m)
+              for d in sorted(base):
+                  if d.weekday() == 6:
+                      n = d + dt.timedelta(days=1)
+                      while n in h:
+                          n += dt.timedelta(days=1)
+                      h.add(n)
+              return h
+
+
+          def horizon(now):
+              # 随時予約：利用日の前日まで。利用月の2か月前の13日8:00から受付
+              released = now.day > 13 or (now.day == 13 and now.hour >= 8)
+              m0 = now.month - 1 + (2 if released else 1)
+              y, m = now.year + m0 // 12, m0 % 12 + 1
+              return now.date() + dt.timedelta(days=1), dt.date(y, m, calendar.monthrange(y, m)[1])
+
+
+          class Site:
+              """1本の接続で続けて通信する（このサイトは接続元が変わるとセッションが切れるため）"""
+              def __init__(self):
+                  ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
+                  proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+                  if proxy:
+                      p = urllib.parse.urlsplit(proxy)
+                      self.conn = http.client.HTTPSConnection(p.hostname, p.port, timeout=30, context=ctx)
+                      self.conn.set_tunnel(HOST, 443)
+                  else:
+                      self.conn = http.client.HTTPSConnection(HOST, 443, timeout=30, context=ctx)
+                  self.cookies = {}
+
+              def request(self, method, path, data=None, ajax=False):
+                  headers = {"Accept-Encoding": "identity"}
+                  body = None
+                  if data is not None:
+                      body = urllib.parse.urlencode(data, doseq=True)
+                      headers["Content-Type"] = "application/x-www-form-urlencoded"
+                  if ajax:
+                      headers.update({"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"})
+                  if self.cookies:
+                      headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+                  self.conn.request(method, "/web/" + path, body=body, headers=headers)
+                  res = self.conn.getresponse()
+                  raw = res.read()
+                  for k, v in res.getheaders():
+                      if k.lower() == "set-cookie":
+                          name, _, rest = v.partition("=")
+                          self.cookies[name.strip()] = rest.split(";", 1)[0]
+                  return raw
+
+              def close(self):
+                  self.conn.close()
+
+
+          def fetch(area, start):
+              common = {"daystart": start.isoformat(), "days": "31", "dayofweek": ["6", "7", "9"],
+                        "dayofweekClearFlg": "0", "timezoneClearFlg": "0", "selectAreaBcd": area,
+                        "selectIcd": "0", "selectPpsClPpscd": "2000_20000010", "date": "4"}
+              err = None
+              for _ in range(3):
+                  site = Site()
+                  try:
+                      site.request("GET", "index.jsp")
+                      site.request("POST", "rsvWOpeUnreservedDailyAction.do", dict(common, displayNo="pawab2000"))
+                      out, offset = [], 0
+                      while True:
+                          raw = site.request("POST", "rsvWOpeUnreservedSearchAjaxAction.do",
+                                             dict(common, displayNo="prwrc2000", offset=str(offset), limit="50"),
+                                             ajax=True)
+                          js = json.loads(raw.decode("cp932"))
+                          out += js.get("results") or []
+                          nxt = js.get("next") or 0
+                          if len(out) >= (js.get("all") or 0) or nxt <= offset:
+                              return out
+                          offset = nxt
+                  except Exception as e:
+                      err = e
+                      time.sleep(5)
+                  finally:
+                      site.close()
+              raise RuntimeError(f"{area} {start} の空き状況を取得できませんでした: {err!r}")
+
+
+          def check(first, last, hol):
+              found = {}
+              for park, area in PARKS.items():
+                  start = first
+                  while start <= last:
+                      for x in fetch(area, start):
+                          d = dt.datetime.strptime(str(x["useYmd"]), "%Y%m%d").date()
+                          st, en = int(x["sTime"]), int(x["eTime"])
+                          if not (first <= d <= last and st >= START_MIN and en <= END_MAX
+                                  and (d.weekday() >= 5 or d in hol)):
+                              continue
+                          key = f"{d:%Y%m%d}-{st:04d}-{x.get('bcd')}"
+                          found[key] = {"key": key, "label": (
+                              f"{d.month}/{d.day}({W[d.weekday()]}{'・祝' if d in hol else ''}) {park} "
+                              f"{x.get('icdNm', 'テニスコート')} {st // 100}:{st % 100:02d}〜{en // 100}:{en % 100:02d}"
+                              f"（空き{x.get('fieldCnt', '?')}面）")}
+                      start += dt.timedelta(days=28)
+              return sorted(found.values(), key=lambda s: s["key"])
+
+
+          def send(subject, body):
+              user = os.environ.get("GMAIL_ADDRESS", "").strip()
+              password = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "")
+              to = os.environ.get("MAIL_TO", "").strip() or user
+              if os.environ.get("DRY_RUN"):
+                  print(f"[DRY_RUN] 件名: {subject}\n{body}")
+                  return
+              if not user or not password:
+                  raise SystemExit("Secrets に GMAIL_ADDRESS と GMAIL_APP_PASSWORD を登録してください。")
+              msg = EmailMessage()
+              msg["Subject"], msg["From"], msg["To"] = subject, user, to
+              msg.set_content(body)
+              with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=30) as s:
+                  s.login(user, password)
+                  s.send_message(msg)
+              print("メールを送りました:", subject)
+
+
+          FOOTER = (f"\n予約はご自身で、次のページからログインして行ってください。\n{SITE}\n"
+                    "トップの空き状況検索で、「どこで」に公園名、「何をする」にテニスを選ぶと探せます。\n\n"
+                    "・空きは先着順です。早めの予約をおすすめします。\n"
+                    "・予約すると料金がかかります。取り消しの返金は利用日が近いほど減り、6日前以降はありません。\n"
+                    "・このメールは GitHub Actions の空き確認（日本時間5〜24時に5分ごと）から自動で送っています。\n")
+
+
+          def main():
+              now = dt.datetime.now(JST)
+              first, last = horizon(now)
+              hol = holidays(first.year) | holidays(last.year)
+              manual = os.environ.get("EVENT") == "workflow_dispatch"
+              try:
+                  with open(STATE, encoding="utf-8") as f:
+                      state = json.load(f)
+              except Exception:
+                  state = {}
+              before = json.dumps(state, sort_keys=True)
+              exit_code = 0
+              try:
+                  slots = check(first, last, hol)
+              except Exception as e:
+                  print("確認に失敗しました:", e)
+                  state["fails"] = state.get("fails", 0) + 1
+                  today = now.date().isoformat()
+                  if manual or (state["fails"] >= 3 and state.get("error_mail") != today):
+                      send(f"【テニスコート空き確認エラー】{now.year}年{now.month}月{now.day}日",
+                           f"空き状況の確認が続けて失敗しています（{state['fails']}回）。\n{e}\n\n"
+                           "予約サイトの仕組みが変わった可能性があります。Claude に確認を依頼してください。\n")
+                      state["error_mail"] = today
+                  exit_code = 1 if manual else 0
+              else:
+                  state["fails"] = 0
+                  prev = set(state.get("notified", []))
+                  new = [s for s in slots if s["key"] not in prev]
+                  print(f"{now:%Y-%m-%d %H:%M} 確認範囲 {first}〜{last}：条件に合う空き {len(slots)} 件、新しい空き {len(new)} 件")
+                  keys = " ".join(s["key"] for s in slots)
+                  if new:
+                      subject = f"【テニスコート空き】{new[0]['label']}" + (f" ほか{len(new) - 1}件" if len(new) > 1 else "")
+                      lines = [f"条件に合うテニスコートの空きが見つかりました（{now:%Y-%m-%d %H:%M} 時点）。", "", "★新しい空き"]
+                      lines += [f"・{s['label']}" for s in new]
+                      cont = [s for s in slots if s["key"] in prev]
+                      if cont:
+                          lines += ["", "続いている空き"] + [f"・{s['label']}" for s in cont]
+                      send(subject, "\n".join(lines) + "\n" + FOOTER + f"\ntcakeys: {keys}\n")
+                  elif manual:
+                      listing = "\n".join(f"・{s['label']}" for s in slots) or "（なし）"
+                      send("【テスト】テニスコート空き確認（GitHub）",
+                           f"GitHub Actions からのテストメールです。届いていれば設定は完了です。\n\n"
+                           f"確認範囲：{first}〜{last}\n条件に合う空き：{len(slots)} 件\n{listing}\n\n"
+                           "今後は、新しい空きが出たときだけお知らせします。\n")
+                  state["notified"] = [s["key"] for s in slots]
+              changed = json.dumps(state, sort_keys=True) != before
+              if changed:
+                  with open(STATE, "w", encoding="utf-8") as f:
+                      json.dump(state, f, ensure_ascii=False)
+              out = os.environ.get("GITHUB_OUTPUT")
+              if out:
+                  with open(out, "a", encoding="utf-8") as f:
+                      f.write(f"changed={'true' if changed else 'false'}\n")
+              sys.exit(exit_code)
+
+
+          main()
+
+      - name: 状態を保存する
+        if: always() && steps.check.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: tennis-state-${{ github.run_id }}-${{ github.run_attempt }}
