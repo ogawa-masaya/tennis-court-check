@@ -1,0 +1,20 @@
+# 一時的な診断用のワークフローです。
+# GitHub の定期実行（schedule）がこのリポジトリで動くかどうかを調べるために置いています。
+# 何も変更せず、時刻を1行表示するだけです。調査が終わったら削除します。
+
+name: cron-probe
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Report
+        run: echo "event=${{ github.event_name }} schedule='${{ github.event.schedule }}' now=$(date -u +%FT%TZ)"
