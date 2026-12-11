@@ -1,6 +1,10 @@
 # さがみはら テニスコート空き確認（GitHub Actions 版）
-# 淵野辺公園・鹿沼公園のテニスコートの、土日祝 8:30〜16:30 の空きを5分ごとに確認し、
+# 淵野辺公園・鹿沼公園のテニスコートの、土日祝 8:30〜16:30 の空きを確認し、
 # 新しい空きが出たら Gmail でメールします。ログインも予約もしません。
+#
+# 起動のしかた：GitHub の定期実行（schedule）は取りこぼしが多いため使っていません。
+# 外部のタイマー（cron-job.org）が5分ごとに、このワークフローの「手動実行」（workflow_dispatch）を呼び出します。
+#
 # 事前に、リポジトリの Settings > Secrets and variables > Actions に次を登録してください。
 #   GMAIL_ADDRESS      送信に使う Gmail アドレス（通知もこのアドレスに届きます）
 #   GMAIL_APP_PASSWORD Google アカウントで作ったアプリ パスワード（16文字）
@@ -9,9 +13,15 @@
 name: テニスコート空き確認
 
 on:
-  schedule:
-    - cron: "*/5 0-14,20-23 * * *"  # 日本時間 5時〜23時台に5分ごと（毎時2分、7分…57分。混み合う毎時0分を避ける。GitHub の時刻は UTC）
-  workflow_dispatch:                 # 手動で実行すると、空きがなくてもテストメールを送ります
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check＝空きの確認だけ（外部タイマーからの起動用）／test＝テストメールも送る"
+        type: choice
+        options:
+          - check
+          - test
+        default: check
 
 concurrency:
   group: tennis-check
@@ -39,7 +49,7 @@ jobs:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
-          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
         run: |
           import calendar, datetime as dt, http.client, json, os, smtplib, ssl, sys, time, urllib.parse
           from email.message import EmailMessage
@@ -197,9 +207,13 @@ jobs:
 
           def main():
               now = dt.datetime.now(JST)
+              test = os.environ.get("MODE") == "test"
+              if not test and now.hour < 5:
+                  # 予約サイトは5〜24時しか使えない。タイマーの設定がずれていても、ここで止める
+                  print(f"{now:%Y-%m-%d %H:%M} 予約サイトの利用時間外（0〜5時）のため、確認しません")
+                  return
               first, last = horizon(now)
               hol = holidays(first.year) | holidays(last.year)
-              manual = os.environ.get("EVENT") == "workflow_dispatch"
               try:
                   with open(STATE, encoding="utf-8") as f:
                       state = json.load(f)
@@ -213,12 +227,12 @@ jobs:
                   print("確認に失敗しました:", e)
                   state["fails"] = state.get("fails", 0) + 1
                   today = now.date().isoformat()
-                  if manual or (state["fails"] >= 3 and state.get("error_mail") != today):
+                  if test or (state["fails"] >= 3 and state.get("error_mail") != today):
                       send(f"【テニスコート空き確認エラー】{now.year}年{now.month}月{now.day}日",
                            f"空き状況の確認が続けて失敗しています（{state['fails']}回）。\n{e}\n\n"
                            "予約サイトの仕組みが変わった可能性があります。Claude に確認を依頼してください。\n")
                       state["error_mail"] = today
-                  exit_code = 1 if manual else 0
+                  exit_code = 1 if test else 0
               else:
                   state["fails"] = 0
                   prev = set(state.get("notified", []))
@@ -233,7 +247,7 @@ jobs:
                       if cont:
                           lines += ["", "続いている空き"] + [f"・{s['label']}" for s in cont]
                       send(subject, "\n".join(lines) + "\n" + FOOTER + f"\ntcakeys: {keys}\n")
-                  elif manual:
+                  elif test:
                       listing = "\n".join(f"・{s['label']}" for s in slots) or "（なし）"
                       send("【テスト】テニスコート空き確認（GitHub）",
                            f"GitHub Actions からのテストメールです。届いていれば設定は完了です。\n\n"
